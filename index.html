@@ -1,0 +1,454 @@
+/* =============================================================
+   NutriGuide Calculate — BMI/BMR/TDEE Form & Results
+   Design: Organic Wellness, step-by-step form with results panel
+   ============================================================= */
+
+import { useState } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import Layout from '@/components/Layout';
+import { useNutrition } from '@/contexts/NutritionContext';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { toast } from 'sonner';
+import {
+  calculateAll, ACTIVITY_LEVELS, COMMON_CONDITIONS, GOAL_OPTIONS,
+  getBMICategory,
+  type UserProfile, type Gender, type ActivityLevel, type Goal
+} from '@/lib/nutrition';
+import ConditionsCombobox from '@/components/ConditionsCombobox';
+import {
+  User, Weight, Ruler, Activity, Target, ChevronRight, ChevronLeft,
+  CheckCircle2, Flame, Dumbbell, Wheat, Droplets, Brain, Loader2,
+  TrendingUp, TrendingDown, Minus
+} from 'lucide-react';
+
+const STEPS = [
+  { id: 1, title: 'ข้อมูลพื้นฐาน', icon: User },
+  { id: 2, title: 'สุขภาพ & กิจกรรม', icon: Activity },
+  { id: 3, title: 'เป้าหมาย', icon: Target },
+];
+
+function BMIGauge({ bmi }: { bmi: number }) {
+  const { label, color } = getBMICategory(bmi);
+  const pct = Math.min(100, Math.max(0, ((bmi - 10) / (45 - 10)) * 100));
+  return (
+    <div className="text-center">
+      <div className="relative w-36 h-36 mx-auto mb-3">
+        <svg viewBox="0 0 120 120" className="w-full h-full -rotate-90">
+          <circle cx="60" cy="60" r="50" fill="none" stroke="oklch(0.92 0.02 85)" strokeWidth="12" />
+          <circle
+            cx="60" cy="60" r="50" fill="none"
+            stroke={bmi < 18.5 ? '#3b82f6' : bmi < 23 ? '#16a34a' : bmi < 27.5 ? '#d97706' : '#dc2626'}
+            strokeWidth="12"
+            strokeDasharray={`${pct * 3.14} 314`}
+            strokeLinecap="round"
+            className="transition-all duration-1000"
+          />
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center rotate-0">
+          <div className="font-mono-data text-3xl font-bold text-foreground">{bmi}</div>
+          <div className="text-xs text-muted-foreground">BMI</div>
+        </div>
+      </div>
+      <div className={`text-sm font-semibold ${color}`}>{label}</div>
+      <div className="text-xs text-muted-foreground mt-1">
+        {bmi < 18.5 ? 'ควรเพิ่มน้ำหนัก' : bmi < 23 ? 'น้ำหนักเหมาะสม' : bmi < 27.5 ? 'ควรลดน้ำหนัก' : 'ควรลดน้ำหนักอย่างเร่งด่วน'}
+      </div>
+    </div>
+  );
+}
+
+function MacroBar({ label, value, target, color }: { label: string; value: number; target: number; color: string }) {
+  return (
+    <div className="flex items-center gap-3">
+      <div className="w-20 text-sm text-muted-foreground text-right">{label}</div>
+      <div className="flex-1 h-2.5 bg-muted rounded-full overflow-hidden">
+        <motion.div
+          initial={{ width: 0 }}
+          animate={{ width: '100%' }}
+          transition={{ duration: 1, ease: 'easeOut' }}
+          className={`h-full rounded-full ${color}`}
+        />
+      </div>
+      <div className="w-20 font-mono-data text-sm font-medium text-foreground">{value}g</div>
+    </div>
+  );
+}
+
+export default function Calculate() {
+  const { saveProfile, saveResult, result, profile, webhookUrl } = useNutrition();
+  const [step, setStep] = useState(1);
+  const [isLoading, setIsLoading] = useState(false);
+  const [aiResponse, setAiResponse] = useState<string>('');
+
+  // Form state
+  const [gender, setGender] = useState<Gender>(profile?.gender || 'male');
+  const [age, setAge] = useState(profile?.age?.toString() || '');
+  const [weight, setWeight] = useState(profile?.weight?.toString() || '');
+  const [height, setHeight] = useState(profile?.height?.toString() || '');
+  const [conditions, setConditions] = useState<string[]>(profile?.conditions || ['ไม่มีโรคประจำตัว']);
+  const [activityLevel, setActivityLevel] = useState<ActivityLevel>(profile?.activityLevel || 'moderate');
+  const [goal, setGoal] = useState<Goal>(profile?.goal || 'maintain');
+
+  // ใช้ ConditionsCombobox component แทน
+
+  const validateStep = () => {
+    if (step === 1) {
+      if (!age || !weight || !height) { toast.error('กรุณากรอกข้อมูลให้ครบถ้วน'); return false; }
+      if (Number(age) < 10 || Number(age) > 120) { toast.error('อายุต้องอยู่ระหว่าง 10-120 ปี'); return false; }
+      if (Number(weight) < 20 || Number(weight) > 300) { toast.error('น้ำหนักต้องอยู่ระหว่าง 20-300 kg'); return false; }
+      if (Number(height) < 100 || Number(height) > 250) { toast.error('ส่วนสูงต้องอยู่ระหว่าง 100-250 cm'); return false; }
+    }
+    return true;
+  };
+
+  const handleCalculate = async () => {
+    const userProfile: UserProfile = {
+      gender, age: Number(age), weight: Number(weight), height: Number(height),
+      conditions, activityLevel, goal,
+    };
+    const calcResult = calculateAll(userProfile);
+    saveProfile(userProfile);
+    saveResult(calcResult);
+    setStep(4); // Show results
+
+    // Send to n8n webhook
+    if (webhookUrl) {
+      setIsLoading(true);
+      try {
+        const payload = { profile: userProfile, result: calcResult, timestamp: new Date().toISOString() };
+        const resp = await fetch(webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          setAiResponse(data?.recommendation || data?.message || JSON.stringify(data, null, 2));
+          toast.success('ได้รับคำแนะนำจาก AI แล้ว!');
+        } else {
+          toast.warning('ส่งข้อมูลไปยัง n8n แล้ว แต่ไม่ได้รับการตอบกลับ');
+        }
+      } catch {
+        toast.error('ไม่สามารถเชื่อมต่อ n8n Webhook ได้ กรุณาตรวจสอบ URL ในหน้าตั้งค่า');
+      } finally {
+        setIsLoading(false);
+      }
+    } else {
+      toast.info('ยังไม่ได้ตั้งค่า Webhook URL — ผลการคำนวณถูกบันทึกแล้ว');
+    }
+  };
+
+  const currentResult = result;
+
+  return (
+    <Layout title="คำนวณโภชนาการ" subtitle="กรอกข้อมูลส่วนตัวเพื่อรับคำแนะนำที่ปรับแต่งเฉพาะสำหรับคุณ">
+      <div className="max-w-4xl mx-auto">
+        {/* Step Indicator */}
+        {step <= 3 && (
+          <div className="flex items-center justify-center gap-2 mb-8">
+            {STEPS.map((s, i) => {
+              const Icon = s.icon;
+              return (
+                <div key={s.id} className="flex items-center gap-2">
+                  <div className={`flex items-center gap-2 px-4 py-2 rounded-full text-sm font-medium transition-all ${
+                    step === s.id
+                      ? 'bg-[oklch(0.28_0.08_145)] text-white shadow-md'
+                      : step > s.id
+                      ? 'bg-[oklch(0.72_0.05_145)] text-white'
+                      : 'bg-muted text-muted-foreground'
+                  }`}>
+                    <Icon className="w-4 h-4" />
+                    <span className="hidden sm:inline">{s.title}</span>
+                    <span className="sm:hidden">{s.id}</span>
+                  </div>
+                  {i < STEPS.length - 1 && (
+                    <ChevronRight className="w-4 h-4 text-muted-foreground" />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <AnimatePresence mode="wait">
+          {/* Step 1: Basic Info */}
+          {step === 1 && (
+            <motion.div
+              key="step1"
+              initial={{ opacity: 0, x: 30 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: -30 }}
+              className="bg-card rounded-2xl border border-border p-6 lg:p-8"
+            >
+              <h2 className="font-display text-xl font-bold text-foreground mb-6">ข้อมูลพื้นฐาน</h2>
+
+              {/* Gender */}
+              <div className="mb-6">
+                <Label className="text-sm font-medium text-foreground mb-3 block">เพศ</Label>
+                <div className="grid grid-cols-2 gap-3">
+                  {(['male', 'female'] as Gender[]).map(g => (
+                    <button
+                      key={g}
+                      onClick={() => setGender(g)}
+                      className={`py-3 px-4 rounded-xl border-2 text-sm font-medium transition-all ${
+                        gender === g
+                          ? 'border-[oklch(0.28_0.08_145)] bg-[oklch(0.95_0.025_85)] text-[oklch(0.28_0.08_145)]'
+                          : 'border-border text-muted-foreground hover:border-[oklch(0.72_0.05_145)]'
+                      }`}
+                    >
+                      {g === 'male' ? '👨 ชาย' : '👩 หญิง'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Age, Weight, Height */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+                <div>
+                  <Label htmlFor="age" className="text-sm font-medium text-foreground mb-1.5 block">อายุ (ปี)</Label>
+                  <Input id="age" type="number" placeholder="25" value={age} onChange={e => setAge(e.target.value)} className="text-center font-mono-data" min="10" max="120" />
+                </div>
+                <div>
+                  <Label htmlFor="weight" className="text-sm font-medium text-foreground mb-1.5 block">น้ำหนัก (kg)</Label>
+                  <Input id="weight" type="number" placeholder="65" value={weight} onChange={e => setWeight(e.target.value)} className="text-center font-mono-data" min="20" max="300" step="0.1" />
+                </div>
+                <div>
+                  <Label htmlFor="height" className="text-sm font-medium text-foreground mb-1.5 block">ส่วนสูง (cm)</Label>
+                  <Input id="height" type="number" placeholder="170" value={height} onChange={e => setHeight(e.target.value)} className="text-center font-mono-data" min="100" max="250" />
+                </div>
+              </div>
+
+              {/* Live BMI Preview */}
+              {weight && height && Number(weight) > 0 && Number(height) > 0 && (
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.95 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  className="p-4 bg-[oklch(0.95_0.025_85)] rounded-xl mb-6"
+                >
+                  <div className="text-xs text-muted-foreground mb-1">BMI เบื้องต้น</div>
+                  {(() => {
+                    const bmi = Math.round((Number(weight) / Math.pow(Number(height) / 100, 2)) * 10) / 10;
+                    const { label, color } = getBMICategory(bmi);
+                    return (
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-data text-2xl font-bold text-foreground">{bmi}</span>
+                        <span className={`text-sm font-medium ${color}`}>{label}</span>
+                      </div>
+                    );
+                  })()}
+                </motion.div>
+              )}
+
+              <Button
+                onClick={() => { if (validateStep()) setStep(2); }}
+                className="w-full bg-[oklch(0.28_0.08_145)] hover:bg-[oklch(0.32_0.07_145)] text-white"
+              >
+                ถัดไป <ChevronRight className="w-4 h-4 ml-1" />
+              </Button>
+            </motion.div>
+          )}
+
+          {/* Step 2: Health & Activity */}
+          {step === 2 && (
+            <motion.div
+              key="step2"
+              initial={{ opacity: 0, x: 30 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: -30 }}
+              className="bg-card rounded-2xl border border-border p-6 lg:p-8"
+            >
+              <h2 className="font-display text-xl font-bold text-foreground mb-6">สุขภาพ & กิจกรรม</h2>
+
+              {/* Conditions */}
+              <div className="mb-6">
+                <Label className="text-sm font-medium text-foreground mb-3 block">โรคประจำตัว</Label>
+                <ConditionsCombobox selected={conditions} onChange={setConditions} />
+              </div>
+
+              {/* Activity Level */}
+              <div className="mb-6">
+                <Label className="text-sm font-medium text-foreground mb-3 block">ระดับการออกกำลังกาย</Label>
+                <div className="space-y-2">
+                  {(Object.entries(ACTIVITY_LEVELS) as [ActivityLevel, typeof ACTIVITY_LEVELS[ActivityLevel]][]).map(([key, val]) => (
+                    <button
+                      key={key}
+                      onClick={() => setActivityLevel(key)}
+                      className={`w-full flex items-center gap-3 p-3 rounded-xl border-2 text-left transition-all ${
+                        activityLevel === key
+                          ? 'border-[oklch(0.28_0.08_145)] bg-[oklch(0.95_0.025_85)]'
+                          : 'border-border hover:border-[oklch(0.72_0.05_145)]'
+                      }`}
+                    >
+                      <div className={`w-4 h-4 rounded-full border-2 flex-shrink-0 transition-colors ${
+                        activityLevel === key ? 'border-[oklch(0.28_0.08_145)] bg-[oklch(0.28_0.08_145)]' : 'border-border'
+                      }`} />
+                      <div>
+                        <div className="text-sm font-medium text-foreground">{val.label}</div>
+                        <div className="text-xs text-muted-foreground">{val.description} · ×{val.multiplier}</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex gap-3">
+                <Button variant="outline" onClick={() => setStep(1)} className="flex-1">
+                  <ChevronLeft className="w-4 h-4 mr-1" /> ย้อนกลับ
+                </Button>
+                <Button onClick={() => setStep(3)} className="flex-1 bg-[oklch(0.28_0.08_145)] hover:bg-[oklch(0.32_0.07_145)] text-white">
+                  ถัดไป <ChevronRight className="w-4 h-4 ml-1" />
+                </Button>
+              </div>
+            </motion.div>
+          )}
+
+          {/* Step 3: Goal */}
+          {step === 3 && (
+            <motion.div
+              key="step3"
+              initial={{ opacity: 0, x: 30 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: -30 }}
+              className="bg-card rounded-2xl border border-border p-6 lg:p-8"
+            >
+              <h2 className="font-display text-xl font-bold text-foreground mb-6">เป้าหมายของคุณ</h2>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-8">
+                {(Object.entries(GOAL_OPTIONS) as [Goal, typeof GOAL_OPTIONS[Goal]][]).map(([key, val]) => {
+                  const Icon = key === 'lose' ? TrendingDown : key === 'gain' ? TrendingUp : Minus;
+                  return (
+                    <button
+                      key={key}
+                      onClick={() => setGoal(key)}
+                      className={`p-5 rounded-xl border-2 text-center transition-all ${
+                        goal === key
+                          ? 'border-[oklch(0.28_0.08_145)] bg-[oklch(0.95_0.025_85)]'
+                          : 'border-border hover:border-[oklch(0.72_0.05_145)]'
+                      }`}
+                    >
+                      <Icon className={`w-8 h-8 mx-auto mb-2 ${goal === key ? 'text-[oklch(0.28_0.08_145)]' : 'text-muted-foreground'}`} />
+                      <div className="font-semibold text-foreground">{val.label}</div>
+                      <div className="text-xs text-muted-foreground mt-1">{val.description}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex gap-3">
+                <Button variant="outline" onClick={() => setStep(2)} className="flex-1">
+                  <ChevronLeft className="w-4 h-4 mr-1" /> ย้อนกลับ
+                </Button>
+                <Button
+                  onClick={handleCalculate}
+                  disabled={isLoading}
+                  className="flex-1 bg-[oklch(0.56_0.12_42)] hover:bg-[oklch(0.50_0.12_42)] text-white font-semibold"
+                >
+                  {isLoading ? <><Loader2 className="w-4 h-4 mr-2 animate-spin" /> กำลังคำนวณ...</> : <><CheckCircle2 className="w-4 h-4 mr-2" /> คำนวณและรับคำแนะนำ</>}
+                </Button>
+              </div>
+            </motion.div>
+          )}
+
+          {/* Step 4: Results */}
+          {step === 4 && currentResult && (
+            <motion.div
+              key="step4"
+              initial={{ opacity: 0, y: 20 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="space-y-6"
+            >
+              {/* BMI + Key Stats */}
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="bg-card rounded-2xl border border-border p-6 flex flex-col items-center justify-center">
+                  <BMIGauge bmi={currentResult.bmi} />
+                </div>
+                <div className="lg:col-span-2 grid grid-cols-2 gap-4">
+                  {[
+                    { label: 'BMR (ขณะพัก)', value: currentResult.bmr.toLocaleString(), unit: 'kcal/วัน', icon: Flame, color: 'bg-orange-100 text-orange-700' },
+                    { label: 'TDEE (ใช้จริง)', value: currentResult.tdee.toLocaleString(), unit: 'kcal/วัน', icon: Activity, color: 'bg-blue-100 text-blue-700' },
+                    { label: 'เป้าหมายแคลอรี่', value: currentResult.targetCalories.toLocaleString(), unit: 'kcal/วัน', icon: Target, color: 'bg-green-100 text-green-700' },
+                    { label: 'ไขมัน', value: `${currentResult.fat}g`, unit: 'ต่อวัน', icon: Droplets, color: 'bg-rose-100 text-rose-700' },
+                  ].map(({ label, value, unit, icon: Icon, color }) => (
+                    <div key={label} className="bg-card rounded-xl border border-border p-4">
+                      <div className={`w-8 h-8 rounded-lg flex items-center justify-center mb-2 ${color}`}>
+                        <Icon className="w-4 h-4" />
+                      </div>
+                      <div className="font-mono-data text-xl font-bold text-foreground">{value}</div>
+                      <div className="text-xs text-muted-foreground">{label}</div>
+                      <div className="text-xs text-muted-foreground">{unit}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Macros */}
+              <div className="bg-card rounded-2xl border border-border p-6">
+                <h3 className="font-display text-lg font-semibold text-foreground mb-4">สารอาหารหลักต่อวัน (Macronutrients)</h3>
+                <div className="space-y-4">
+                  <MacroBar label="โปรตีน" value={currentResult.protein} target={currentResult.protein} color="bg-blue-500" />
+                  <MacroBar label="คาร์โบไฮเดรต" value={currentResult.carbs} target={currentResult.carbs} color="bg-amber-500" />
+                  <MacroBar label="ไขมัน" value={currentResult.fat} target={currentResult.fat} color="bg-rose-500" />
+                </div>
+                <div className="mt-4 grid grid-cols-3 gap-3 text-center">
+                  {[
+                    { label: 'โปรตีน', value: currentResult.protein, cal: currentResult.protein * 4, color: 'text-blue-600' },
+                    { label: 'คาร์บ', value: currentResult.carbs, cal: currentResult.carbs * 4, color: 'text-amber-600' },
+                    { label: 'ไขมัน', value: currentResult.fat, cal: currentResult.fat * 9, color: 'text-rose-600' },
+                  ].map(({ label, value, cal, color }) => (
+                    <div key={label} className="bg-muted rounded-lg p-3">
+                      <div className={`font-mono-data text-xl font-bold ${color}`}>{value}g</div>
+                      <div className="text-xs text-muted-foreground">{label}</div>
+                      <div className="text-xs text-muted-foreground">≈ {cal} kcal</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* AI Recommendation */}
+              {isLoading && (
+                <div className="bg-card rounded-2xl border border-border p-6 flex items-center gap-3">
+                  <Loader2 className="w-5 h-5 animate-spin text-[oklch(0.28_0.08_145)]" />
+                  <span className="text-muted-foreground">กำลังวิเคราะห์ข้อมูลด้วย AI...</span>
+                </div>
+              )}
+
+              {aiResponse && (
+                <motion.div
+                  initial={{ opacity: 0, y: 20 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="bg-[oklch(0.95_0.025_85)] rounded-2xl border border-[oklch(0.85_0.03_145)] p-6"
+                >
+                  <div className="flex items-center gap-2 mb-4">
+                    <Brain className="w-5 h-5 text-[oklch(0.28_0.08_145)]" />
+                    <h3 className="font-display text-lg font-semibold text-foreground">คำแนะนำจาก AI</h3>
+                  </div>
+                  <div className="text-sm text-foreground leading-relaxed whitespace-pre-wrap">{aiResponse}</div>
+                </motion.div>
+              )}
+
+              {!webhookUrl && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex items-start gap-3">
+                  <Brain className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+                  <div className="text-sm">
+                    <div className="font-medium text-amber-800 mb-1">ยังไม่ได้เชื่อมต่อ AI</div>
+                    <div className="text-amber-700">ไปที่หน้า <strong>ตั้งค่า</strong> เพื่อกรอก n8n Webhook URL แล้วคำนวณใหม่เพื่อรับคำแนะนำเมนูอาหารจาก AI</div>
+                  </div>
+                </div>
+              )}
+
+              <Button
+                onClick={() => setStep(1)}
+                variant="outline"
+                className="w-full"
+              >
+                คำนวณใหม่
+              </Button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </Layout>
+  );
+}
